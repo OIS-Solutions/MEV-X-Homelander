@@ -80,7 +80,7 @@ BASE_FORK_RPC=<archive RPC> yarn test:fork # Base mainnet fork against the live 
 5. **`afterSwap` for any other swap.** If the transaction's sender (`tx.origin`) or the pool manager caller (e.g. an aggregator router) is on the pool's backrun skip list (`setBackrunSkip`, `BACKRUN_SKIP_ROLE`), the hook returns without a backrun. The list is read only when the pool has entries on it (`backrunSkipCount != 0`). Otherwise:
    - **A sync the caller left pending is set aside.** A caller may keep a currency synced across the swap (`sync`, transfer, swap, `settle` later). The settlements of the backrun and of the donation would consume or reset that sync, and the caller's later `settle()` would then credit nothing. So, if the pool manager (V4: `getSyncedCurrency`/`getSyncedReserves`) or the Vault (Infinity: `getVaultReserve`) has a non-native currency synced, the hook calls `settle()` for the amount already paid (balance above the synced reserve) before the backrun, or, if nothing has been paid yet, resets the sync (`sync` of the native currency). Either way the backrun never runs under the caller's sync: the Infinity executor's native `settle{value}` would revert under it, and the V4 executor's `settle()` would call the synced token's `balanceOf` inside the backrun budget. After the backrun, the hook calls `take` for that amount, `sync` for the currency and transfers the amount back. The currency is synced again, and the caller's `settle()` is credited exactly what it paid, plus whatever it pays afterwards. A native sync needs nothing: it is the pool manager's default state. Both steps run in `afterSwap` itself, outside the self-call, so a synced token that reverts or burns gas reverts the caller's own swap instead of skipping the backrun.
    - The hook calls `this.runArbitrage(...)` with `callGasBudget` gas. Inside the call:
-   1. `router.initialArbCheck`. If there is no arbitrage, the hook stops.
+   1. `router.initialArbCheck`. If there is no arbitrage, the hook stops. In hard mode, a swap that is `shortOfBudget` reverts here when the check reports an arbitrage or does not answer (see **Hard mode** below).
    2. `router.constructArbitrageRoute(poolId, zeroForOne, arbData, -delta.amount0, -delta.amount1)`. If it reports no route, the hook stops.
    3. `executor.executeRouteWithStatus(route, pools, amountIn, profitToken, hook)` inside try/catch.
    4. The profit is the hook's balance increase in `profitToken`.
@@ -88,15 +88,15 @@ BASE_FORK_RPC=<archive RPC> yarn test:fork # Base mainnet fork against the live 
    6. The rest is transferred, or sent as native currency, to the distributor, and `distributeProfit(poolId, token, sender)` is called inside try/catch.
    7. The hook emits `ProfitShared(poolId, token, donatedToLps, sentToDistributor)`.
    8. `runArbitrage` returns `failed`. It is true when the router or executor failed after an arbitrage was found.
-   9. If `runArbitrage` reverted or returned `failed`, the hook emits `BackrunFailed(poolId, reverted, outOfGas)` outside the self-call, unless hard mode reverts the swap (next step). `outOfGas` is the hard-mode condition: the transaction left the backrun short of its budget and the backrun ran out of gas. In soft mode it marks the swaps that went through without a backrun because of the transaction's gas limit.
-6. **Hard mode** (per pool, off by default). The swap reverts with `Insufficient gas for afterSwap hook` only when all three conditions hold:
-   - the backrun failed;
-   - the gas available to it was less than `callGasBudget`, so the transaction did not provide enough gas;
-   - the call returned at most `(1 + outOfGasDepth)/64` of the gas, so it ran out of gas rather than failing.
+   9. If `runArbitrage` reverted or returned `failed`, the hook emits `BackrunFailed(poolId, reverted, shortOfBudget)` outside the self-call. `shortOfBudget` is measured before the self-call: 63/64 of the gas the hook had was less than `callGasBudget`, so the backrun got less than its budget (a call forwards at most 63/64 of the gas left).
+6. **Hard mode** (per pool, off by default). The hook measures `shortOfBudget` before the self-call. Once `initialArbCheck` reports an arbitrage, or does not answer (it reverted or ran out of gas), a swap that is `shortOfBudget` reverts with `Insufficient gas for afterSwap hook`, before the route is built and before the executor runs. So:
+   - a swap with an arbitrage must bring `callGasBudget` for its backrun: `eth_estimateGas` lands on swap + budget;
+   - a swap that brought the budget is not reverted by the hook, whether the backrun succeeds or fails;
+   - a swap without an arbitrage is not reverted, whatever its gas.
 
    Hard mode never reverts a swap whose `tx.origin` or pool manager caller is on the pool's hard mode skip list (`setHardModeSkip`, `HARD_MODE_SKIP_ROLE`). The list is read only when the pool has entries on it (`hardModeSkipCount != 0`).
 
-   `outOfGasDepth` (default 8) covers an out of gas that happens several call frames below the hook. If the transaction provided the full budget, hard mode never reverts the swap.
+   `callGasBudget` is what wallets see in the estimate of a swap with an arbitrage. Its default is 1,000,000 (`DEFAULT_CALL_GAS_BUDGET`, changed for new pools with `setDefaults`, per pool with `setCallGasBudget`, at most `MAX_CALL_GAS_BUDGET` = 5,000,000); it should be set per pool from the cost of the pool's routes, and revisited when gas costs change.
 
 ## Roles
 
@@ -104,9 +104,9 @@ The hooks use OpenZeppelin `AccessControlDefaultAdminRules` with a transfer dela
 
 | Role | Granted as | Can |
 | --- | --- | --- |
-| `DEFAULT_ADMIN_ROLE` | single account, two-step transfer | set router, executor and distributor; defaults; fee per tick spacing; default out-of-gas depth; everything below |
+| `DEFAULT_ADMIN_ROLE` | single account, two-step transfer | set router, executor and distributor; defaults; fee per tick spacing; everything below |
 | `FEE_MANAGER_ROLE` | globally, or for one pool as `poolRole(role, poolId)` | static fee, dynamic fee on/off and bounds, fee overrides |
-| `POOL_ADMIN_ROLE` | globally, or for one pool | LP share, hard mode, call gas budget, out-of-gas depth |
+| `POOL_ADMIN_ROLE` | globally, or for one pool | LP share, hard mode, call gas budget |
 | `BACKRUN_SKIP_ROLE` | globally, or for one pool | backrun skip list: wallets (`tx.origin`) and routers (pool manager caller) whose swaps are not backrun |
 | `HARD_MODE_SKIP_ROLE` | globally, or for one pool | hard mode skip list: wallets (`tx.origin`) and routers (pool manager caller) whose swaps hard mode never reverts |
 

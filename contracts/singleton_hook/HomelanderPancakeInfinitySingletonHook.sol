@@ -28,8 +28,9 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 	using SafeERC20 for IERC20;
 
 	uint256 public constant MAX_CALL_GAS_BUDGET = 5_000_000;
+	// gas the backrun may spend; in hard mode a swap with an arbitrage must bring it
+	uint32 public constant DEFAULT_CALL_GAS_BUDGET = 1_000_000;
 	uint256 public constant BPS_DENOMINATOR = 10_000;
-	uint8 public constant MAX_OUT_OF_GAS_DEPTH = 32;
 	// 10%: cap of every LP fee the hook sets (static, per-address and dynamic)
 	uint24 public constant MAX_LP_FEE = 100_000;
 	// bytes32(uint256(keccak256("homelander.singletonHook.backrun")) - 1): set while runArbitrage runs the executor
@@ -50,7 +51,6 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		bool hardMode;
 		uint16 lpShareBps;
 		uint32 callGasBudget;
-		uint8 outOfGasDepth;
 		uint16 overriddenFeeCount;
 		uint16 backrunSkipCount;
 		uint16 hardModeSkipCount;
@@ -66,7 +66,6 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 	bool public defaultHardMode;
 	uint24 public defaultDynamicFeeMin;
 	uint24 public defaultDynamicFeeMax;
-	uint8 public defaultOutOfGasDepth;
 	mapping(int24 tickSpacing => uint24 fee) public feeByTickSpacing;
 
 	mapping(bytes32 poolId => PoolConfig) public poolConfig;
@@ -91,7 +90,6 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 	event PoolLpShareSet(bytes32 indexed poolId, uint16 lpShareBps);
 	event PoolHardModeSet(bytes32 indexed poolId, bool enabled);
 	event PoolCallGasBudgetSet(bytes32 indexed poolId, uint32 callGasBudget);
-	event PoolOutOfGasDepthSet(bytes32 indexed poolId, uint8 depth);
 	event ProfitShared(bytes32 indexed poolId, address profitToken, uint256 donatedToLps, uint256 sentToDistributor);
 	event BackrunFailed(bytes32 indexed poolId, bool reverted, bool outOfGas);
 
@@ -118,9 +116,8 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		profitDistributor = IProfitDistributor(p.profitDistributor);
 		defaultFee = p.defaultFee;
 		defaultLpShareBps = p.defaultLpShareBps;
-		defaultCallGasBudget = uint32(MAX_CALL_GAS_BUDGET);
+		defaultCallGasBudget = DEFAULT_CALL_GAS_BUDGET;
 		defaultDynamicFeeMax = MAX_LP_FEE;
-		defaultOutOfGasDepth = 8;
 
 		_setFeeForTickSpacing(1, 100);
 		_setFeeForTickSpacing(10, 500);
@@ -214,10 +211,6 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		emit DefaultsSet(fee, lpShareBps, callGasBudget, hardMode, dynamicFeeMin, dynamicFeeMax);
 	}
 
-	function setDefaultOutOfGasDepth(uint8 depth) external onlyRole(DEFAULT_ADMIN_ROLE) {
-		require(depth <= MAX_OUT_OF_GAS_DEPTH, "depth too high");
-		defaultOutOfGasDepth = depth;
-	}
 
 	function setFeeForTickSpacing(int24 tickSpacing, uint24 fee) external onlyRole(DEFAULT_ADMIN_ROLE) {
 		_setFeeForTickSpacing(tickSpacing, fee);
@@ -302,11 +295,6 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		emit PoolCallGasBudgetSet(poolId, callGasBudget);
 	}
 
-	function setOutOfGasDepth(bytes32 poolId, uint8 depth) external onlyPoolRole(POOL_ADMIN_ROLE, poolId) {
-		require(depth <= MAX_OUT_OF_GAS_DEPTH, "depth too high");
-		poolConfig[poolId].outOfGasDepth = depth;
-		emit PoolOutOfGasDepthSet(poolId, depth);
-	}
 
 	// ──────────────────── Views ────────────────────
 
@@ -375,7 +363,6 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 			hardMode: defaultHardMode,
 			lpShareBps: defaultLpShareBps,
 			callGasBudget: budget,
-			outOfGasDepth: defaultOutOfGasDepth,
 			overriddenFeeCount: 0,
 			backrunSkipCount: 0,
 			hardModeSkipCount: 0
@@ -432,19 +419,18 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		// Both run outside runArbitrage, so a failure of the synced token reverts the swap instead of skipping the backrun
 		(Currency synced, uint256 syncedPaid) = _settleCallerSync();
 		uint256 gasBefore = gasleft();
+		bool shortOfBudget = gasBefore - gasBefore / 64 < c.callGasBudget;
+		bool insufficientGas = c.hardMode && shortOfBudget && !_hardModeSkipped(c, poolId, sender);
 		(bool success, bytes memory ret) = address(this).call{gas: c.callGasBudget}(
-			abi.encodeCall(this.runArbitrage, (poolId, params.zeroForOne, -delta.amount0(), -delta.amount1(), sender))
+			abi.encodeCall(this.runArbitrage, (poolId, params.zeroForOne, -delta.amount0(), -delta.amount1(), sender, insufficientGas))
 		);
-		uint256 gasAfter = gasleft();
 		_resyncCallerSync(synced, syncedPaid);
 
-		if (!success || abi.decode(ret, (bool))) {
-			// the swap left the arbitrage less than its budget and it burned its gas
-			// (an out of gas up to outOfGasDepth calls deep hands back at most (1 + depth)/64)
-			bool shortOfBudget = gasBefore - gasBefore / 64 < c.callGasBudget;
-			bool outOfGas = shortOfBudget && gasAfter * 64 <= gasBefore * (1 + uint256(c.outOfGasDepth));
-			if (c.hardMode && outOfGas && !_hardModeSkipped(c, poolId, sender)) revert("Insufficient gas for afterSwap hook");
-			emit BackrunFailed(poolId, !success, outOfGas);
+		if (!success) {
+			if (insufficientGas) revert("Insufficient gas for afterSwap hook");
+			emit BackrunFailed(poolId, true, shortOfBudget);
+		} else if (abi.decode(ret, (bool))) {
+			emit BackrunFailed(poolId, false, shortOfBudget);
 		}
 
 		return (this.afterSwap.selector, 0);
@@ -457,7 +443,8 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		bool zeroForOne,
 		int128 negAmount0,
 		int128 negAmount1,
-		address sender
+		address sender,
+		bool insufficientGas
 	) external returns (bool failed) {
 		require(msg.sender == address(this), "self only");
 		IMevxRouter router = mevxRouter;
@@ -465,10 +452,14 @@ contract HomelanderPancakeInfinitySingletonHook is CLBaseHook, AccessControlDefa
 		(bool successInitialArbCheck, bytes memory returnDataInitialArbCheck) = address(router).call(
 			abi.encodeCall(IMevxRouter.initialArbCheck, (poolId, !zeroForOne))
 		);
-		if (!successInitialArbCheck || returnDataInitialArbCheck.length != 64) return false;
+		if (!successInitialArbCheck || returnDataInitialArbCheck.length != 64) {
+			if (insufficientGas) revert("Insufficient gas for afterSwap hook");
+			return false;
+		}
 
 		(bool isArbPossible, bytes16 arbData) = abi.decode(returnDataInitialArbCheck, (bool, bytes16));
 		if (!isArbPossible) return false;
+		if (insufficientGas) revert("Insufficient gas for afterSwap hook");
 
 		address profitToken;
 		address[] memory pools;

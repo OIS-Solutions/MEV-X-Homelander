@@ -184,6 +184,44 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		}
 	}
 
+	/// hard mode: eth_estimateGas must land on a limit that executes the backrun, and be the edge
+	async function expectEstimateRunsBackrun(hook: any, manager: any, testRouter: any, key: any, poolId: string, executor: string) {
+		const admin = await hook.owner();
+		await impersonateAccount(admin);
+		await setBalance(admin, 10n ** 18n);
+		const adminHook: any = hook.connect(await ethers.getSigner(admin));
+		await (await adminHook.setHardMode(poolId, true)).wait();
+		for (const budget of [1_000_000, 3_000_000]) {
+			await (await adminHook.setCallGasBudget(poolId, budget)).wait();
+			const g = Number(await testRouter.swap.estimateGas(key, true, 10n ** 18n));
+			let snapshot = await network.provider.send('evm_snapshot', []);
+			const r = (await (await testRouter.swap(key, true, 10n ** 18n, {gasLimit: g})).wait())!;
+			await expectBackrun(hook, manager, r, poolId, executor);
+			await network.provider.send('evm_revert', [snapshot]);
+			snapshot = await network.provider.send('evm_snapshot', []);
+			let reverted = false;
+			try {
+				await (await testRouter.swap(key, true, 10n ** 18n, {gasLimit: Math.floor(g * 0.97)})).wait();
+			} catch {
+				reverted = true;
+			}
+			await network.provider.send('evm_revert', [snapshot]);
+			expect(reverted, '3% below the estimate must revert').to.equal(true);
+			// the backrun breaks between the estimate and the inclusion (here: the executor is replaced by an account with no
+			// code): the swap still goes through at the estimate, without a backrun and without a revert
+			snapshot = await network.provider.send('evm_snapshot', []);
+			const liveExecutor = await hook.mevxExecutor();
+			await (await adminHook.setMevxExecutor(ethers.Wallet.createRandom().address)).wait();
+			const r2 = (await (await testRouter.swap(key, true, 10n ** 18n, {gasLimit: g})).wait())!;
+			expect(events(hook, r2, 'ProfitShared').length).to.equal(0);
+			expect(events(hook, r2, 'BackrunFailed').length).to.equal(1);
+			await network.provider.send('evm_revert', [snapshot]);
+			expect(await hook.mevxExecutor()).to.equal(liveExecutor);
+			console.log(`      hard mode, budget ${budget}: estimateGas ${g}, backrun at the estimate OK, 3% less reverts, broken backrun at the estimate goes through`);
+		}
+		await (await adminHook.setHardMode(poolId, false)).wait();
+	}
+
 	it('Uniswap V4 singleton hook', async () => {
 		const hook = await installHook('HomelanderUniV4SingletonHook', BASE.uniV4.hook, (f, c) => mineUniV4Salt(f, c));
 		const manager: any = await ethers.getContractAt('PoolManager', BASE.uniV4.poolManager, user);
@@ -214,6 +252,7 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		console.log(`      profit ${ethers.formatEther(sent * 2n)} WETH, swap gas ${r.gasUsed}`);
 		const holding = await deployTestRouter('UniV4SyncHoldingRouter', [BASE.uniV4.poolManager], user);
 		await expectBackrunsUnderPendingSync(hook, manager, holding, key, poolId, await hook.mevxExecutor());
+		await expectEstimateRunsBackrun(hook, manager, testRouter, key, poolId, await hook.mevxExecutor());
 	});
 
 	it('PancakeSwap Infinity CL singleton hook', async () => {
@@ -254,5 +293,6 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		console.log(`      profit ${ethers.formatEther(sent * 2n)} WETH, swap gas ${r.gasUsed}`);
 		const holding = await deployTestRouter('PancakeSyncHoldingRouter', [BASE.pancake.vault, BASE.pancake.clPoolManager], user);
 		await expectBackrunsUnderPendingSync(hook, manager, holding, key, poolId, await hook.mevxExecutor());
+		await expectEstimateRunsBackrun(hook, manager, testRouter, key, poolId, await hook.mevxExecutor());
 	});
 });

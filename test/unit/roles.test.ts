@@ -21,7 +21,6 @@ for (const dex of DEXES) {
 				() => h.setLpShareBps(poolId, 1),
 				() => h.setHardMode(poolId, true),
 				() => h.setCallGasBudget(poolId, 1),
-				() => h.setOutOfGasDepth(poolId, 1),
 				() => h.setBackrunSkip(poolId, s.bob.address, true),
 				() => h.setHardModeSkip(poolId, s.bob.address, true),
 			])
@@ -29,7 +28,6 @@ for (const dex of DEXES) {
 			for (const call of [
 				() => h.grantRole(FEE_MANAGER_ROLE, s.alice.address),
 				() => h.setDefaults(1, 1, 1, true, 0, 1),
-				() => h.setDefaultOutOfGasDepth(1),
 				() => h.setFeeForTickSpacing(10, 1),
 				() => h.setMevxRouter(s.alice.address),
 				() => h.setMevxExecutor(s.alice.address),
@@ -57,7 +55,7 @@ for (const dex of DEXES) {
 			await expect(h.setPoolFee(a.poolId, 112)).to.be.revertedWith('not authorized');
 		});
 
-		it('a pool admin sets LP share, hard mode, gas budget and out-of-gas depth of its pool, within bounds', async () => {
+		it('a pool admin sets LP share, hard mode and gas budget of its pool, within bounds', async () => {
 			const s = await setup();
 			const {poolId} = await createPool(s);
 			await (await s.hook.grantRole(await s.hook.poolRole(POOL_ADMIN_ROLE, poolId), s.bob.address)).wait();
@@ -65,14 +63,12 @@ for (const dex of DEXES) {
 			await expect(h.setLpShareBps(poolId, 2500)).to.emit(s.hook, 'PoolLpShareSet').withArgs(poolId, 2500);
 			await expect(h.setHardMode(poolId, true)).to.emit(s.hook, 'PoolHardModeSet').withArgs(poolId, true);
 			await expect(h.setCallGasBudget(poolId, 2_000_000)).to.emit(s.hook, 'PoolCallGasBudgetSet').withArgs(poolId, 2_000_000);
-			await expect(h.setOutOfGasDepth(poolId, 12)).to.emit(s.hook, 'PoolOutOfGasDepthSet').withArgs(poolId, 12);
 			await expect(h.setBackrunSkip(poolId, s.carol.address, true)).to.be.revertedWith('not authorized'); // separate role
 			const c = await s.hook.poolConfig(poolId);
-			expect([c.lpShareBps, c.hardMode, c.callGasBudget, c.outOfGasDepth]).to.deep.equal([2500n, true, 2_000_000n, 12n]);
+			expect([c.lpShareBps, c.hardMode, c.callGasBudget]).to.deep.equal([2500n, true, 2_000_000n]);
 			expect(await s.hook.getHardMode(poolId)).to.equal(true);
 			await expect(h.setLpShareBps(poolId, 10_001)).to.be.revertedWith('lp share too high');
 			await expect(h.setCallGasBudget(poolId, 5_000_001)).to.be.revertedWith('callGasBudget too high');
-			await expect(h.setOutOfGasDepth(poolId, 33)).to.be.revertedWith('depth too high');
 			await expect(h.setPoolFee(poolId, 1)).to.be.revertedWith('not authorized');
 		});
 
@@ -152,17 +148,15 @@ for (const dex of DEXES) {
 			const s = await setup();
 			const before = await createPool(s, 10);
 			await expect(s.hook.setDefaults(4000, 1000, 1_500_000, true, 100, 9000)).to.emit(s.hook, 'DefaultsSet');
-			await (await s.hook.setDefaultOutOfGasDepth(3)).wait();
 			const after = await createPool(s, 7);
 			const c = await s.hook.poolConfig(after.poolId);
-			expect([c.staticFee, c.lpShareBps, c.callGasBudget, c.hardMode, c.dynamicFeeMin, c.dynamicFeeMax, c.outOfGasDepth]).to.deep.equal([
+			expect([c.staticFee, c.lpShareBps, c.callGasBudget, c.hardMode, c.dynamicFeeMin, c.dynamicFeeMax]).to.deep.equal([
 				4000n,
 				1000n,
 				1_500_000n,
 				true,
 				100n,
 				9000n,
-				3n,
 			]);
 			const o = await s.hook.poolConfig(before.poolId);
 			expect([o.lpShareBps, o.hardMode]).to.deep.equal([5000n, false]);
@@ -170,7 +164,6 @@ for (const dex of DEXES) {
 			await expect(s.hook.setDefaults(100_001, 1000, 1, true, 0, 1)).to.be.revertedWith('invalid fee');
 			await expect(s.hook.setDefaults(1, 10_001, 1, true, 0, 1)).to.be.revertedWith('lp share too high');
 			await expect(s.hook.setDefaults(1, 1, 1, true, 2, 1)).to.be.revertedWith('invalid bounds');
-			await expect(s.hook.setDefaultOutOfGasDepth(33)).to.be.revertedWith('depth too high');
 		});
 	});
 }

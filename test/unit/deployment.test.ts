@@ -17,8 +17,7 @@ for (const dex of DEXES) {
 			expect(await s.hook.profitDistributor()).to.equal(s.params.profitDistributor);
 			expect(await s.hook.defaultFee()).to.equal(DEFAULT_FEE);
 			expect(await s.hook.defaultLpShareBps()).to.equal(DEFAULT_LP_SHARE_BPS);
-			expect(await s.hook.defaultCallGasBudget()).to.equal(5_000_000n);
-			expect(await s.hook.defaultOutOfGasDepth()).to.equal(8n);
+			expect(await s.hook.defaultCallGasBudget()).to.equal(1_000_000n);
 			expect(await s.hook.defaultHardMode()).to.equal(false);
 			for (const [ts, fee] of [[1, 100], [10, 500], [50, 2500], [60, 3000], [200, 10000]])
 				expect(await s.hook.feeByTickSpacing(ts)).to.equal(BigInt(fee));
@@ -78,8 +77,7 @@ for (const dex of DEXES) {
 			expect(c.dynamicFeeEnabled).to.equal(false);
 			expect(c.lpShareBps).to.equal(BigInt(DEFAULT_LP_SHARE_BPS));
 			expect(c.hardMode).to.equal(false);
-			expect(c.callGasBudget).to.equal(5_000_000n);
-			expect(c.outOfGasDepth).to.equal(8n);
+			expect(c.callGasBudget).to.equal(1_000_000n);
 			expect((await s.hook.poolKeys(pool.poolId)).hooks).to.equal(s.hook.target);
 
 			expect(await s.mevxRouter.initCalls()).to.equal(1n);
@@ -120,7 +118,7 @@ for (const dex of DEXES) {
 		it('hook entry points: only the pool manager calls the callbacks, only the hook itself runs the arbitrage and donates', async () => {
 			const s = await setup();
 			const pool = await createPool(s, 10);
-			await expect(s.hook.runArbitrage(pool.poolId, true, 1, -1, s.deployer.address)).to.be.revertedWith('self only');
+			await expect(s.hook.runArbitrage(pool.poolId, true, 1, -1, s.deployer.address, false)).to.be.revertedWith('self only');
 			await expect(s.hook.donateAndSettle(pool.key, 1, 0)).to.be.revertedWith('self only');
 			await expect(s.hook.afterInitialize(s.deployer.address, pool.key, 2n ** 96n, 0)).to.be.reverted;
 		});

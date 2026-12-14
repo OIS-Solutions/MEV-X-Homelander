@@ -42,7 +42,38 @@ for (const dex of DEXES) {
 		it('backruns as in soft mode when the transaction has the gas', async () => {
 			const s = await setup();
 			const {pool, base} = await prepare(s, {hard: true});
-			expect(await outcome(s, pool, base, 1.5)).to.equal('backrun');
+			for (const share of [1.05, 1.5, 3]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('backrun');
+		});
+
+		it('with an arbitrage, a swap short of the budget reverts even though the backrun would have fit in its gas', async () => {
+			// the gas check comes before the route and the executor: the budget is what a swap with an arbitrage must bring
+			const s = await setup();
+			const {pool, base} = await prepare(s, {hard: true});
+			for (const share of [0.3, 0.6, 0.9, 0.99]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('revert');
+			await (await s.hook.setHardMode(pool.poolId, false)).wait();
+			expect(await outcome(s, pool, base, 0.6)).to.equal('backrun'); // soft mode: the same swap is backrun
+		});
+
+		for (const [what, mode] of [
+			['reverts', RouterMode.Revert],
+			['burns its gas', RouterMode.BurnGas],
+		] as const)
+			it(`the price check ${what}: a swap short of the budget reverts, a swap with the budget goes through as "no arbitrage"`, async () => {
+				const s = await setup();
+				const {pool, base} = await prepare(s, {hard: true});
+				await (await s.mevxRouter.setModes(RouterMode.Normal, mode, RouterMode.Normal)).wait();
+				for (const share of [0.3, 0.6, 0.99]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('revert');
+				for (const share of [1.05, 1.5]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('noBackrun');
+				await (await s.hook.setHardMode(pool.poolId, false)).wait();
+				expect(await outcome(s, pool, base, 0.6)).to.equal('noBackrun'); // soft mode: "no arbitrage" whatever the gas
+			});
+
+		it('without an arbitrage, a swap short of the budget goes through', async () => {
+			const s = await setup();
+			const {pool, base} = await prepare(s, {hard: true});
+			await (await s.mevxRouter.setArbitrage(false, '0x00000000000000000000000000000000', ethers.ZeroAddress, 0, '0x')).wait();
+			for (const share of [0.05, 0.3]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('noBackrun');
+			expect(await s.mevxRouter.constructCalls()).to.equal(0n);
 		});
 
 		it('a backrun that burns its gas because the transaction left it short of its budget reverts the swap', async () => {
@@ -63,10 +94,13 @@ for (const dex of DEXES) {
 			for (const share of [1.1, 1.5, 3]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('noBackrun');
 		});
 
-		it('a backrun that fails without burning its gas does not revert the swap, whatever the gas', async () => {
+		it('a backrun that fails for another reason reverts the swap only while the transaction is short of the budget', async () => {
+			// hard mode judges by the gas the transaction brought, not by why the backrun failed: with the budget available
+			// the swap always goes through
 			const s = await setup();
 			const {pool, base} = await prepare(s, {hard: true, router: RouterMode.Revert});
-			for (const share of [0.05, 0.3, 0.6, 1.0]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('noBackrun');
+			for (const share of [0.05, 0.3, 0.6, 1.0]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('revert');
+			for (const share of [1.1, 1.5, 3]) expect(await outcome(s, pool, base, share), `${share}`).to.equal('noBackrun');
 		});
 
 		it('soft mode: the same short swaps go through without the backrun', async () => {
@@ -86,12 +120,6 @@ for (const dex of DEXES) {
 			expect(await outcome(s, pool, base, 0.6)).to.equal('noBackrun');
 		});
 
-		it('with outOfGasDepth 0 an out of gas below the first call frame is not recognised', async () => {
-			const s = await setup();
-			const {pool, base} = await prepare(s, {hard: true, executor: ExecutorMode.BurnGas});
-			await (await s.hook.setOutOfGasDepth(pool.poolId, 0)).wait();
-			expect(await outcome(s, pool, base, 0.6)).to.equal('noBackrun');
-		});
 		it('BackrunFailed reports an out of gas the transaction caused, in soft mode where the swap goes through', async () => {
 			const s = await setup();
 			const {pool, base} = await prepare(s, {hard: false, executor: ExecutorMode.BurnGas});
