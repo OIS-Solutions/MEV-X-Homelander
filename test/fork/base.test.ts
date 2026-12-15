@@ -20,11 +20,16 @@ const BASE = {
 	marketPool: '0xd0b53D9277642d899DF5C87A3966A349A798F224', // Uniswap V3 WETH/USDC 0.05%
 	mevxRouter: '0x59D1C6dC76EC6eAB41B48045B990530Daf50b1b3',
 	routeBookFactory: '0xa422814165abb337907b6d453a600063Eb698540',
-	uniV4: {poolManager: '0x498581fF718922c3f8e6A244956aF099B2652b2b', hook: '0x4F0067581931d9205E848862a7042b5EBc11f0c0'},
+	uniV4: {
+		poolManager: '0x498581fF718922c3f8e6A244956aF099B2652b2b',
+		hook: '0x4F0067581931d9205E848862a7042b5EBc11f0c0',
+		quoter: '0x0d5e0F971ED27FBfF6c2837bf31316121532048D', // canonical V4Quoter
+	},
 	pancake: {
 		vault: '0x238a358808379702088667322f80aC48bAd5e6c4',
 		clPoolManager: '0xa0FfB9c1CE1Fe56963B0321B32E7A0302114058b',
 		hook: '0x5c9717DD21055c40b498F9F38CCe91FC3AAEf2B8',
+		quoter: '0xd0737C9762912dD34c3271197E362Aa736Df0926', // canonical CLQuoter
 	},
 };
 const TICK_SPACING = 30;
@@ -44,6 +49,12 @@ const ERC20_ABI = [
 	'function approve(address,uint256) returns (bool)',
 	'function balanceOf(address) view returns (uint256)',
 	'function deposit() payable',
+];
+const V4_QUOTER_ABI = [
+	'function quoteExactInputSingle((tuple(address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) poolKey, bool zeroForOne, uint128 exactAmount, bytes hookData) params) returns (uint256 amountOut, uint256 gasEstimate)',
+];
+const PANCAKE_QUOTER_ABI = [
+	'function quoteExactInputSingle((tuple(address currency0, address currency1, address hooks, address poolManager, uint24 fee, bytes32 parameters) poolKey, bool zeroForOne, uint128 exactAmount, bytes hookData) params) returns (uint256 amountOut, uint256 gasEstimate)',
 ];
 const V3_POOL_ABI = [
 	'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)',
@@ -96,7 +107,8 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		// USDC from the market pool's reserves
 		await impersonateAccount(BASE.marketPool);
 		await setBalance(BASE.marketPool, 10n ** 18n);
-		await (await (usdc.connect(await ethers.getSigner(BASE.marketPool)) as any).transfer(user.address, 500_000n * 10n ** 6n)).wait();
+		const poolUsdc: bigint = await usdc.balanceOf(BASE.marketPool);
+		await (await (usdc.connect(await ethers.getSigner(BASE.marketPool)) as any).transfer(user.address, poolUsdc / 2n)).wait();
 		const slot0 = await new Contract(BASE.marketPool, V3_POOL_ABI, user).slot0();
 		sqrtPriceX96 = slot0.sqrtPriceX96;
 		tick = Number(slot0.tick);
@@ -222,6 +234,40 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		await (await adminHook.setHardMode(poolId, false)).wait();
 	}
 
+	/// the canonical quoter (V4Quoter, Infinity CLQuoter) runs the swap, hooks included, inside an eth_call: hard mode must not break the quote. With the
+	/// quoter's gas limited below swap + budget the hook's revert reaches the quoter; the quoter on the pool's hard mode skip
+	/// list quotes at any gas, and the amount is the same as with unlimited gas (the backrun does not change the swap delta)
+	async function expectQuotesSurviveHardMode(hook: any, key: any, poolId: string, quoterAddress: string, quoterAbi: string[]) {
+		const quoter = new Contract(quoterAddress, quoterAbi, user);
+		const params = {poolKey: key, zeroForOne: true, exactAmount: 10n ** 18n, hookData: '0x'};
+		const admin = await hook.owner();
+		await impersonateAccount(admin);
+		await setBalance(admin, 10n ** 18n);
+		const adminHook: any = hook.connect(await ethers.getSigner(admin));
+		await (await adminHook.setCallGasBudget(poolId, 1_000_000)).wait();
+		await (await adminHook.setHardMode(poolId, true)).wait();
+
+		const full = await quoter.quoteExactInputSingle.staticCall(params);
+		expect(full.amountOut).to.be.greaterThan(0n);
+		let failed = false;
+		try {
+			await quoter.quoteExactInputSingle.staticCall(params, {gasLimit: 1_000_000});
+		} catch {
+			failed = true;
+		}
+		expect(failed, 'a quote with 1M gas must fail under hard mode: the hook reverts short of its budget').to.equal(true);
+
+		await (await adminHook.setHardModeSkip(poolId, quoterAddress, true)).wait();
+		const limited = await quoter.quoteExactInputSingle.staticCall(params, {gasLimit: 1_000_000});
+		expect(limited.amountOut).to.equal(full.amountOut);
+		const ample = await quoter.quoteExactInputSingle.staticCall(params, {gasLimit: 3_000_000});
+		expect(ample.amountOut).to.equal(full.amountOut);
+		console.log(`      quoter ${quoterAddress.slice(0, 8)}, hard mode, budget 1M: unlimited gas ${full.amountOut} (gasEstimate ${full.gasEstimate}); 1M gas reverts; quoter on the skip list: 1M gas ${limited.amountOut} (gasEstimate ${limited.gasEstimate}), 3M gas ${ample.amountOut}`);
+
+		await (await adminHook.setHardModeSkip(poolId, quoterAddress, false)).wait();
+		await (await adminHook.setHardMode(poolId, false)).wait();
+	}
+
 	it('Uniswap V4 singleton hook', async () => {
 		const hook = await installHook('HomelanderUniV4SingletonHook', BASE.uniV4.hook, (f, c) => mineUniV4Salt(f, c));
 		const manager: any = await ethers.getContractAt('PoolManager', BASE.uniV4.poolManager, user);
@@ -253,6 +299,7 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		const holding = await deployTestRouter('UniV4SyncHoldingRouter', [BASE.uniV4.poolManager], user);
 		await expectBackrunsUnderPendingSync(hook, manager, holding, key, poolId, await hook.mevxExecutor());
 		await expectEstimateRunsBackrun(hook, manager, testRouter, key, poolId, await hook.mevxExecutor());
+		await expectQuotesSurviveHardMode(hook, key, poolId, BASE.uniV4.quoter, V4_QUOTER_ABI);
 	});
 
 	it('PancakeSwap Infinity CL singleton hook', async () => {
@@ -294,5 +341,6 @@ describeFork(`Base fork at block ${BLOCK}: live router and executor backrun a sw
 		const holding = await deployTestRouter('PancakeSyncHoldingRouter', [BASE.pancake.vault, BASE.pancake.clPoolManager], user);
 		await expectBackrunsUnderPendingSync(hook, manager, holding, key, poolId, await hook.mevxExecutor());
 		await expectEstimateRunsBackrun(hook, manager, testRouter, key, poolId, await hook.mevxExecutor());
+		await expectQuotesSurviveHardMode(hook, key, poolId, BASE.pancake.quoter, PANCAKE_QUOTER_ABI);
 	});
 });
