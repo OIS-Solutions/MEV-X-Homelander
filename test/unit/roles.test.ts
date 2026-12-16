@@ -107,6 +107,21 @@ for (const dex of DEXES) {
 			expect(await s.hook.hardModeSkipped(b.poolId, s.carol.address)).to.equal(false);
 		});
 
+		it('entries for all pools take the role for all pools or the admin: a manager of one pool cannot write them', async () => {
+			const s = await setup();
+			const a = await createPool(s, 10);
+			for (const role of [FEE_MANAGER_ROLE, BACKRUN_SKIP_ROLE, HARD_MODE_SKIP_ROLE])
+				await (await s.hook.grantRole(await s.hook.poolRole(role, a.poolId), s.alice.address)).wait();
+			const h: any = s.hook.connect(s.alice);
+			await expect(h.setFeeOverrideAllPools(s.bob.address, 1)).to.be.revertedWith('not authorized');
+			await expect(h.setBackrunSkipAllPools(s.bob.address, true)).to.be.revertedWith('not authorized');
+			await expect(h.setHardModeSkipAllPools(s.bob.address, true)).to.be.revertedWith('not authorized');
+			await (await s.hook.grantRole(HARD_MODE_SKIP_ROLE, s.alice.address)).wait(); // the role for all pools
+			await expect(h.setHardModeSkipAllPools(s.bob.address, true)).to.emit(s.hook, 'HardModeSkipSetAllPools').withArgs(s.bob.address, true);
+			await expect(h.setBackrunSkipAllPools(s.bob.address, true)).to.be.revertedWith('not authorized');
+			await expect(s.hook.setFeeOverrideAllPools(s.bob.address, 1)).to.emit(s.hook, 'FeeOverrideSetAllPools'); // the admin
+		});
+
 		it('the role itself (not per pool) covers every pool', async () => {
 			const s = await setup();
 			const a = await createPool(s, 10);

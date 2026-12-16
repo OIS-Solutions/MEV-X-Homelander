@@ -115,6 +115,43 @@ for (const dex of DEXES) {
 			expect(await s.hook.getFee(b.poolId, ZERO, s.alice.address, true, -1)).to.equal(3000n);
 		});
 
+		it('fee overrides for all pools: apply to every pool, the pool entry is looked up first', async () => {
+			const s = await setup();
+			const a = await createPool(s, 10);
+			const b = await createPool(s, 60);
+			await expect(s.hook.setFeeOverrideAllPools(s.alice.address, 1)).to.emit(s.hook, 'FeeOverrideSetAllPools').withArgs(s.alice.address, 1);
+			expect(await s.hook.getFee(a.poolId, ZERO, s.alice.address, true, -1)).to.equal(0n);
+			expect(await s.hook.getFee(b.poolId, ZERO, s.alice.address, true, -1)).to.equal(0n);
+			expect(await s.hook.getFee(a.poolId, ZERO, s.bob.address, true, -1)).to.equal(500n);
+			await (await s.hook.setFeeOverride(a.poolId, s.alice.address, 301)).wait(); // the pool's own entry wins
+			expect(await s.hook.getFee(a.poolId, ZERO, s.alice.address, true, -1)).to.equal(300n);
+			expect(await s.hook.getFee(b.poolId, ZERO, s.alice.address, true, -1)).to.equal(0n);
+			await (await s.hook.setFeeOverrideAllPools(s.testRouter.target, 101)).wait(); // a router, for all pools
+			expect(await s.hook.getFee(b.poolId, s.testRouter.target, s.bob.address, true, -1)).to.equal(100n);
+			expect(await s.hook.getFee(b.poolId, s.testRouter.target, s.alice.address, true, -1)).to.equal(0n); // origin first
+			expect(await swapFee(s, await swap(s, b, true, {from: s.alice}))).to.deep.equal([0n]);
+			await expect(s.hook.setFeeOverrideAllPools(s.alice.address, 100_002)).to.be.revertedWith('invalid fee');
+			await (await s.hook.setFeeOverrideAllPools(s.alice.address, 0)).wait();
+			await (await s.hook.setFeeOverrideAllPools(s.testRouter.target, 0)).wait();
+			expect(await s.hook.getFee(b.poolId, s.testRouter.target, s.alice.address, true, -1)).to.equal(3000n);
+		});
+
+		it('the backrun skip list for all pools covers every pool, by wallet and by router', async () => {
+			const s = await setup();
+			const pool = await createPool(s, 10);
+			await armArbitrage(s, pool, true);
+			await expect(s.hook.setBackrunSkipAllPools(s.alice.address, true)).to.emit(s.hook, 'BackrunSkipSetAllPools').withArgs(s.alice.address, true);
+			expect(events(s.hook, await swap(s, pool, true, {from: s.alice}), 'ProfitShared').length).to.equal(0);
+			expect(await s.mevxRouter.checkCalls()).to.equal(0n);
+			expect(events(s.hook, await swap(s, pool, true, {from: s.bob}), 'ProfitShared').length).to.equal(1);
+			await (await s.hook.setBackrunSkipAllPools(s.testRouter.target, true)).wait();
+			expect(events(s.hook, await swap(s, pool, true, {from: s.bob}), 'ProfitShared').length).to.equal(0);
+			expect((await s.hook.poolConfig(pool.poolId)).backrunSkipCount).to.equal(0n);
+			await (await s.hook.setBackrunSkipAllPools(s.alice.address, false)).wait();
+			await (await s.hook.setBackrunSkipAllPools(s.testRouter.target, false)).wait();
+			expect(events(s.hook, await swap(s, pool, true, {from: s.alice}), 'ProfitShared').length).to.equal(1);
+		});
+
 		it('dynamic fee: off by default; enabled while the router has no getDynamicFee keeps the static fee', async () => {
 			const s = await setup();
 			const pool = await createPool(s, 10);

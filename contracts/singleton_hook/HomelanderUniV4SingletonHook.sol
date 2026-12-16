@@ -89,6 +89,10 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 	mapping(bytes32 poolId => mapping(address account => bool)) public backrunSkipped;
 	// hard mode never reverts swaps sent by these wallets (tx.origin) or through these contracts (pool manager caller)
 	mapping(bytes32 poolId => mapping(address account => bool)) public hardModeSkipped;
+	// the same three, for every pool; read on every swap after the pool's own entries
+	mapping(address account => uint24 feePlusOne) public feeOverridePlusOneAllPools;
+	mapping(address account => bool) public backrunSkippedAllPools;
+	mapping(address account => bool) public hardModeSkippedAllPools;
 
 
 	event ProfitDistributorSet(address oldProfitDistributor, address newProfitDistributor);
@@ -101,6 +105,9 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 	event FeeOverrideSet(bytes32 indexed poolId, address indexed account, uint24 feePlusOne);
 	event BackrunSkipSet(bytes32 indexed poolId, address indexed account, bool skipped);
 	event HardModeSkipSet(bytes32 indexed poolId, address indexed account, bool skipped);
+	event FeeOverrideSetAllPools(address indexed account, uint24 feePlusOne);
+	event BackrunSkipSetAllPools(address indexed account, bool skipped);
+	event HardModeSkipSetAllPools(address indexed account, bool skipped);
 	event PoolLpShareSet(bytes32 indexed poolId, uint16 lpShareBps);
 	event PoolHardModeSet(bytes32 indexed poolId, bool enabled);
 	event PoolCallGasBudgetSet(bytes32 indexed poolId, uint32 callGasBudget);
@@ -169,6 +176,12 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 	modifier onlyPoolRole(bytes32 role, bytes32 poolId) {
 		require(hasPoolRole(role, poolId, msg.sender), "not authorized");
 		require(poolConfig[poolId].initialized, "unknown pool");
+		_;
+	}
+
+	// the role for all pools (the role itself), or the admin
+	modifier onlyAllPoolsRole(bytes32 role) {
+		require(hasRole(DEFAULT_ADMIN_ROLE, msg.sender) || hasRole(role, msg.sender), "not authorized");
 		_;
 	}
 
@@ -260,6 +273,12 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 		emit FeeOverrideSet(poolId, account, feePlusOne);
 	}
 
+	function setFeeOverrideAllPools(address account, uint24 feePlusOne) external onlyAllPoolsRole(FEE_MANAGER_ROLE) {
+		require(feePlusOne <= MAX_LP_FEE + 1, "invalid fee");
+		feeOverridePlusOneAllPools[account] = feePlusOne;
+		emit FeeOverrideSetAllPools(account, feePlusOne);
+	}
+
 	// ──────────────────── Pool admin ────────────────────
 
 	function setLpShareBps(bytes32 poolId, uint16 lpShareBps) external onlyPoolRole(POOL_ADMIN_ROLE, poolId) {
@@ -284,6 +303,16 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 		else c.hardModeSkipCount--;
 		hardModeSkipped[poolId][account] = skipped;
 		emit HardModeSkipSet(poolId, account, skipped);
+	}
+
+	function setBackrunSkipAllPools(address account, bool skipped) external onlyAllPoolsRole(BACKRUN_SKIP_ROLE) {
+		backrunSkippedAllPools[account] = skipped;
+		emit BackrunSkipSetAllPools(account, skipped);
+	}
+
+	function setHardModeSkipAllPools(address account, bool skipped) external onlyAllPoolsRole(HARD_MODE_SKIP_ROLE) {
+		hardModeSkippedAllPools[account] = skipped;
+		emit HardModeSkipSetAllPools(account, skipped);
 	}
 
 	function setHardMode(bytes32 poolId, bool enabled) external onlyPoolRole(POOL_ADMIN_ROLE, poolId) {
@@ -318,11 +347,14 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 		if (sender == address(mevxExecutor) && _inBackrun()) return 0;
 		PoolConfig memory c = poolConfig[poolId];
 
+		uint24 overrideFee;
 		if (c.overriddenFeeCount != 0) {
-			uint24 overrideFee = feeOverridePlusOne[poolId][origin];
+			overrideFee = feeOverridePlusOne[poolId][origin];
 			if (overrideFee == 0) overrideFee = feeOverridePlusOne[poolId][sender];
-			if (overrideFee != 0) return overrideFee - 1;
 		}
+		if (overrideFee == 0) overrideFee = feeOverridePlusOneAllPools[origin];
+		if (overrideFee == 0) overrideFee = feeOverridePlusOneAllPools[sender];
+		if (overrideFee != 0) return overrideFee - 1;
 
 		if (c.dynamicFeeEnabled) {
 			(bool ok, bytes memory ret) = address(mevxRouter).staticcall{gas: c.callGasBudget}(
@@ -410,7 +442,7 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 			return (BaseHook.afterSwap.selector, 0);
 		}
 
-		if (c.backrunSkipCount != 0 && (backrunSkipped[poolId][tx.origin] || backrunSkipped[poolId][sender])) return (BaseHook.afterSwap.selector, 0);
+		if (_listed(backrunSkipped, backrunSkippedAllPools, c.backrunSkipCount, poolId, sender)) return (BaseHook.afterSwap.selector, 0);
 
 		// a currency the caller synced and has not settled yet would be consumed or reset by the settlements of the
 		// backrun and the donation: what was paid is settled to the hook here (an unpaid sync is just reset) and the
@@ -556,7 +588,20 @@ contract HomelanderUniV4SingletonHook is BaseHook, AccessControlDefaultAdminRule
 	}
 
 	function _hardModeSkipped(PoolConfig memory c, bytes32 poolId, address sender) internal view returns (bool) {
-		return c.hardModeSkipCount != 0 && (hardModeSkipped[poolId][tx.origin] || hardModeSkipped[poolId][sender]);
+		return _listed(hardModeSkipped, hardModeSkippedAllPools, c.hardModeSkipCount, poolId, sender);
+	}
+
+	/// the wallet (tx.origin) or the pool manager caller is on the pool's list (read when the pool has entries) or on
+	/// the list for all pools (always read)
+	function _listed(
+		mapping(bytes32 => mapping(address => bool)) storage list,
+		mapping(address => bool) storage listAllPools,
+		uint16 poolCount,
+		bytes32 poolId,
+		address sender
+	) internal view returns (bool) {
+		if (poolCount != 0 && (list[poolId][tx.origin] || list[poolId][sender])) return true;
+		return listAllPools[tx.origin] || listAllPools[sender];
 	}
 
 	function _inBackrun() internal view returns (bool active) {

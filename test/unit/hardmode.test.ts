@@ -120,6 +120,18 @@ for (const dex of DEXES) {
 			expect(await outcome(s, pool, base, 0.6)).to.equal('noBackrun');
 		});
 
+		it('the hard mode skip list for all pools covers this pool too', async () => {
+			const s = await setup();
+			const {pool, base} = await prepare(s, {hard: true, router: RouterMode.BurnGas});
+			await expect(s.hook.setHardModeSkipAllPools(s.testRouter.target, true)).to.emit(s.hook, 'HardModeSkipSetAllPools').withArgs(s.testRouter.target, true);
+			expect(await outcome(s, pool, base, 0.6)).to.equal('noBackrun');
+			await (await s.hook.setHardModeSkipAllPools(s.testRouter.target, false)).wait();
+			expect(await outcome(s, pool, base, 0.6)).to.equal('revert');
+			await (await s.hook.setHardModeSkipAllPools(s.deployer.address, true)).wait(); // the deployer sends the swap
+			expect(await outcome(s, pool, base, 0.6)).to.equal('noBackrun');
+			expect((await s.hook.poolConfig(pool.poolId)).hardModeSkipCount).to.equal(0n);
+		});
+
 		it('BackrunFailed reports an out of gas the transaction caused, in soft mode where the swap goes through', async () => {
 			const s = await setup();
 			const {pool, base} = await prepare(s, {hard: false, executor: ExecutorMode.BurnGas});
